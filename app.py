@@ -1,4 +1,3 @@
-import json
 from datetime import datetime, timedelta
 import numpy as np
 import pandas as pd
@@ -13,11 +12,10 @@ st.set_page_config(
     layout="wide"
 )
 
-# --- 1. Telemetry Ingestion / Simulator ---
 @st.cache_data
 def generate_sample_telemetry(hours: int = 24, freq_minutes: int = 10, seed: int = 24) -> pd.DataFrame:
     """Generates 24-hour ESP32 + PZEM-004T telemetry with injected surge & bypass events."""
-    np.random.seed(seed)
+    rng = np.random.default_rng(seed)
     steps = int((hours * 60) / freq_minutes)
     now = datetime.now().replace(minute=0, second=0, microsecond=0) - timedelta(hours=hours)
     timestamps = [now + timedelta(minutes=i * freq_minutes) for i in range(steps)]
@@ -26,9 +24,9 @@ def generate_sample_telemetry(hours: int = 24, freq_minutes: int = 10, seed: int
     baseline_kw = 0.75 + 0.40 * np.sin((t - 6) * np.pi / 12) + 0.22 * np.sin((t - 17) * np.pi / 6)
     baseline_kw = np.clip(baseline_kw, 0.12, None)
 
-    power_kw = baseline_kw + np.random.normal(0, 0.04, size=steps)
-    voltage = 230.0 + np.random.normal(0, 1.1, size=steps)
-    pf = np.clip(0.97 + np.random.normal(0, 0.01, size=steps), 0.85, 0.99)
+    power_kw = baseline_kw + rng.normal(0, 0.04, size=steps)
+    voltage = 230.0 + rng.normal(0, 1.1, size=steps)
+    pf = np.clip(0.97 + rng.normal(0, 0.01, size=steps), 0.85, 0.99)
 
     # Event 1: Abrupt Load Surge around hour 13
     surge_start = int(steps * 0.54)
@@ -51,15 +49,23 @@ def generate_sample_telemetry(hours: int = 24, freq_minutes: int = 10, seed: int
         "pf": np.round(pf, 2)
     })
 
-# --- 2. Preprocessing & Feature Engineering ---
 def clean_and_engineer_features(df: pd.DataFrame, window: int = 6) -> pd.DataFrame:
     df = df.copy()
+    required = ["timestamp", "voltage", "current", "power_kw"]
+    for col in required:
+        if col not in df.columns:
+            raise ValueError(f"Missing required column: {col}")
+
+    if "pf" not in df.columns:
+        df["pf"] = 0.98
+    if "device_id" not in df.columns:
+        df["device_id"] = "NODE_ECE_01"
+
     df["timestamp"] = pd.to_datetime(df["timestamp"])
     df = df.sort_values("timestamp").drop_duplicates(subset=["timestamp"])
 
     for col in ["voltage", "current", "power_kw", "pf"]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce").interpolate(method="linear").bfill().ffill()
+        df[col] = pd.to_numeric(df[col], errors="coerce").interpolate(method="linear").bfill().ffill()
 
     df["rolling_power_mean"] = df["power_kw"].rolling(window=window, min_periods=1).mean()
     df["power_delta"] = df["power_kw"].diff().fillna(0.0)
@@ -68,19 +74,16 @@ def clean_and_engineer_features(df: pd.DataFrame, window: int = 6) -> pd.DataFra
     df["hour_cos"] = np.cos(2 * np.pi * hours / 24.0)
     return df.reset_index(drop=True)
 
-# --- 3. Hybrid Anomaly Scoring & Fault Classification ---
 def detect_and_classify(df: pd.DataFrame, threshold: float = 0.42, seq_len: int = 6) -> pd.DataFrame:
     feature_cols = ["voltage", "current", "power_kw", "pf", "rolling_power_mean", "power_delta", "hour_sin", "hour_cos"]
     scaler = MinMaxScaler()
     X_scaled = scaler.fit_transform(df[feature_cols])
 
-    # Isolation Forest Score
     iso = IsolationForest(n_estimators=150, contamination=0.08, random_state=42)
     iso.fit(X_scaled)
     raw_iso = -iso.decision_function(X_scaled)
     iso_scores = (raw_iso - raw_iso.min()) / (raw_iso.max() - raw_iso.min() + 1e-8)
 
-    # Sequence Reconstruction Residual Score
     if "baseline_kw" in df.columns:
         residual = np.abs(df["power_kw"].values - df["baseline_kw"].values)
     else:
@@ -113,7 +116,7 @@ def detect_and_classify(df: pd.DataFrame, threshold: float = 0.42, seq_len: int 
     df["severity"] = severities
     return df
 
-# --- 4. Streamlit User Interface ---
+# Sidebar
 with st.sidebar:
     st.header("Meter Configuration")
     input_mode = st.selectbox("Input Mode", ["ESP32 Live MQTT Feed (Simulated)", "Upload CSV Telemetry Log"])
@@ -130,12 +133,18 @@ with st.sidebar:
     st.success("ESP32 Link: Connected")
     st.caption("UART Baud: 9600 bps | Interval: 5 sec")
 
+# Header
 st.title("Smart Meter Load & Anomaly Monitor")
 st.caption("Live electrical telemetry from ESP32 + PZEM-004T with unsupervised outlier detection.")
 
-raw_df = pd.read_csv(uploaded_file) if uploaded_file is not None else generate_sample_telemetry()
-df = clean_and_engineer_features(raw_df)
-result_df = detect_and_classify(df, threshold=threshold)
+try:
+    raw_df = pd.read_csv(uploaded_file) if uploaded_file is not None else generate_sample_telemetry()
+    df = clean_and_engineer_features(raw_df)
+    result_df = detect_and_classify(df, threshold=threshold)
+except Exception as exc:
+    st.error(f"Error processing telemetry data: {exc}")
+    st.stop()
+
 flagged_df = result_df[result_df["severity"] != "NORMAL"]
 
 # KPI Cards

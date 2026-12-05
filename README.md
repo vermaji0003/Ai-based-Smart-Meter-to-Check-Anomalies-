@@ -1,2 +1,9 @@
-# Ai-based-Smart-Meter-to-Check-Anomalies-
-It is an AI based smart meter that detect the anamolies comes when appliances are in a working state , and it gives user data where the problem came from and what kind by the detection method.
+# Smart Meter Load & Anomaly Monitor
+
+ESP32 + PZEM-004T telemetry dashboard with unsupervised anomaly detection (Isolation Forest + sequence residual scoring).
+
+## Run Locally
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
